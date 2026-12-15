@@ -8,9 +8,11 @@ import "math/big"
 
 // LiquidityChange - одно добавление или изъятие ликвидности, в "сырых" числах
 type LiquidityChange struct {
-	Added   bool     // true - добавили, false - забрали
-	Amount0 *big.Int // USDC, 6 decimals
-	Amount1 *big.Int // WETH, 18 decimals
+	Added     bool     // true - добавили, false - забрали
+	TickLower int32    // нижняя граница диапазона позиции
+	TickUpper int32    // верхняя граница диапазона позиции
+	Amount0   *big.Int // USDC, 6 decimals
+	Amount1   *big.Int // WETH, 18 decimals
 }
 
 type LiquidityFlow struct {

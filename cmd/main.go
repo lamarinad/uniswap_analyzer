@@ -5,14 +5,20 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"os"
+	"strings"
+	"sync"
 	"time"
 
 	"trading/internal/blockchain"
 	"trading/internal/exchanges"
 	"trading/internal/metrics"
 	"trading/internal/pool"
+	"trading/internal/subgraph"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethclient"
 )
 
 // Uniswap V3 USDC/WETH
@@ -24,7 +30,14 @@ const blocksPerHour = 300
 // пункт 18: обмен от этого размера в USDC считаем крупным ("китом")
 const whaleThresholdUSDC = 100_000
 
+// пункт 22: полоса вокруг текущей цены, 0.01 = +/-1%
+const nearbyBand = 0.01
+
+// пункт 24: сабграф знает NFT-позиции и может отставать на блок-два, поэтому несколько процентов L допустимы
+const inRangeLiqSlack = 0.05
+
 func main() {
+	loadEnvFile(".env")
 	ctx := context.Background()
 
 	client, err := blockchain.Connect()
@@ -35,85 +48,121 @@ func main() {
 
 	poolAddr := common.HexToAddress(poolAddress)
 
-	// без текущей цены остальные метрики считаются, поэтому ошибку не роняем а печатаем в пункте 1
-	sqrtNow, priceErr := blockchain.CurrentSqrtPriceX96(ctx, client, poolAddr)
-
-	// для пункта 15: лучшие заявки на биржах сразу после цены пула, чтобы сравнивать цены одного момента
-	binance, binanceErr := exchanges.BinanceBidAsk(ctx, "ETHUSDC")
-	bybit, bybitErr := exchanges.BybitBidAsk(ctx, "ETHUSDC")
-
-	// для TVL: сколько монет лежит на адресе пула, ошибку тоже не роняем а печатаем в пункте 10
-	// адреса монет спрашиваем у самого пула: в этом пуле token0 = USDC, token1 = WETH
-	var usdcRaw, wethRaw *big.Int
-	var usdcErr, wethErr error
-	token0, token1, tokensErr := blockchain.PoolTokens(ctx, client, poolAddr)
-	if tokensErr == nil {
-		usdcRaw, usdcErr = blockchain.TokenBalance(ctx, client, token0, poolAddr)
-		wethRaw, wethErr = blockchain.TokenBalance(ctx, client, token1, poolAddr)
-	}
-
-	// для пункта 12: ставка комиссии пула (500 = 0.05%) и доля протокола Uniswap, ошибки печатаем в пункте 12
-	feePips, feeErr := blockchain.PoolFee(ctx, client, poolAddr)
-	feeProtocol, feeProtocolErr := blockchain.PoolFeeProtocol(ctx, client, poolAddr)
-
-	// для пункта 14: на каждый размер сделки спрашиваем Quoter, что будет при покупке ETH за USDC
-	// и при продаже ETH на ту же сумму по текущей цене; ошибку печатаем в пункте 14
-	impactSizesUSD := []float64{10_000, 100_000, 1_000_000}
-	var impacts []impactQuote
-	var impactErr error
-	switch {
-	case priceErr != nil:
-		impactErr = fmt.Errorf("нет текущей цены: %w", priceErr)
-	case tokensErr != nil:
-		impactErr = fmt.Errorf("не удалось узнать монеты пула: %w", tokensErr)
-	case feeErr != nil:
-		impactErr = fmt.Errorf("не удалось узнать ставку комиссии: %w", feeErr)
-	default:
-		ethPrice := pool.ETHPriceUSDC(sqrtNow)
-		for _, usd := range impactSizesUSD {
-			usdcIn := toRaw(usd, 1e6)
-			buy, err := blockchain.QuoteExactInput(ctx, client, token0, token1, feePips, usdcIn)
-			if err != nil {
-				impactErr = err
-				break
-			}
-			wethIn := toRaw(usd/ethPrice, 1e18)
-			sell, err := blockchain.QuoteExactInput(ctx, client, token1, token0, feePips, wethIn)
-			if err != nil {
-				impactErr = err
-				break
-			}
-			impacts = append(impacts, impactQuote{
-				usd:       usd,
-				buy:       metrics.ImpactTrade{USDCRaw: usdcIn, WETHRaw: buy.AmountOut, PriceAfter: pool.ETHPriceUSDC(buy.SqrtPriceX96After)},
-				sell:      metrics.ImpactTrade{USDCRaw: sell.AmountOut, WETHRaw: wethIn, PriceAfter: pool.ETHPriceUSDC(sell.SqrtPriceX96After)},
-				buyTicks:  buy.TicksCrossed,
-				sellTicks: sell.TicksCrossed,
-			})
-		}
-	}
-
-	header, err := client.HeaderByNumber(ctx, nil)
-	if err != nil {
-		log.Fatal(err)
+	// первая волна: эти запросы друг от друга не зависят
+	var (
+		sqrtNow        *big.Int
+		tickNow        int32
+		priceErr       error
+		activeLiq      *big.Int
+		activeLiqErr   error
+		spacing        int32
+		spacingErr     error
+		token0, token1 common.Address
+		tokensErr      error
+		feePips        uint32
+		feeErr         error
+		feeProtocol    uint8
+		feeProtocolErr error
+		header         *types.Header
+		headerErr      error
+		binance        exchanges.BidAsk
+		binanceErr     error
+		bybit          exchanges.BidAsk
+		bybitErr       error
+	)
+	parallel(
+		func() { sqrtNow, tickNow, priceErr = blockchain.PoolSlot0(ctx, client, poolAddr) },
+		func() { activeLiq, activeLiqErr = blockchain.PoolLiquidity(ctx, client, poolAddr) },
+		func() { spacing, spacingErr = blockchain.TickSpacing(ctx, client, poolAddr) },
+		func() { token0, token1, tokensErr = blockchain.PoolTokens(ctx, client, poolAddr) },
+		func() { feePips, feeErr = blockchain.PoolFee(ctx, client, poolAddr) },
+		func() { feeProtocol, feeProtocolErr = blockchain.PoolFeeProtocol(ctx, client, poolAddr) },
+		func() { header, headerErr = client.HeaderByNumber(ctx, nil) },
+		func() { binance, binanceErr = exchanges.BinanceBidAsk(ctx, "ETHUSDC") },
+		func() { bybit, bybitErr = exchanges.BybitBidAsk(ctx, "ETHUSDC") },
+	)
+	if headerErr != nil {
+		log.Fatal(headerErr)
 	}
 	toBlock := header.Number.Uint64()
 	fromBlock := toBlock - blocksPerHour
+	hourStart := time.Unix(int64(header.Time), 0).Add(-time.Duration(blocksPerHour)*12*time.Second - 2*time.Minute)
+	hourEnd := time.Unix(int64(header.Time), 0).Add(time.Minute)
 
-	// для пункта 16: base fee следующего блока (туда попадет транзакция, отправленная сейчас)
-	// и чаевые последних блоков
-	gasFees, gasErr := blockchain.GasFees(ctx, client, header.Number)
-
-	swaps, err := blockchain.FetchSwaps(ctx, client, poolAddr, fromBlock, toBlock)
-	if err != nil {
-		log.Fatal(err)
+	// вторая волна: каждому уже хватает ответа из первой
+	var (
+		tickNets                   []blockchain.TickNet
+		tickNetsErr                error
+		usdcRaw, wethRaw           *big.Int
+		usdcErr, wethErr           error
+		impacts                    []impactQuote
+		impactErr                  error
+		gasFees                    blockchain.RecentFees
+		gasErr                     error
+		swaps                      []blockchain.Swap
+		swapsErr                   error
+		liqEvents                  []blockchain.LiquidityEvent
+		liqErr                     error
+		binanceMin, bybitMin       []exchanges.MinutePrice
+		binanceMinErr, bybitMinErr error
+		rangePositions             []subgraph.Position
+		rangeErr                   error
+	)
+	parallel(
+		// тики для пунктов 22 и 23: полоса +/-1%
+		func() {
+			if priceErr != nil || activeLiqErr != nil || spacingErr != nil {
+				return
+			}
+			low, high := metrics.BandTicks(tickNow, nearbyBand)
+			tickNets, tickNetsErr = blockchain.TickLiquidityNets(ctx, client, poolAddr, low, high, spacing)
+		},
+		// для TVL: сколько монет лежит на адресе пула
+		func() {
+			if tokensErr != nil {
+				return
+			}
+			parallel(
+				func() { usdcRaw, usdcErr = blockchain.TokenBalance(ctx, client, token0, poolAddr) },
+				func() { wethRaw, wethErr = blockchain.TokenBalance(ctx, client, token1, poolAddr) },
+			)
+		},
+		// для пункта 14: на каждый размер сделки спрашиваем Quoter покупку и продажу
+		func() {
+			switch {
+			case priceErr != nil:
+				impactErr = fmt.Errorf("нет текущей цены: %w", priceErr)
+			case tokensErr != nil:
+				impactErr = fmt.Errorf("не удалось узнать монеты пула: %w", tokensErr)
+			case feeErr != nil:
+				impactErr = fmt.Errorf("не удалось узнать ставку комиссии: %w", feeErr)
+			default:
+				impacts, impactErr = quoteImpacts(ctx, client, token0, token1, feePips, sqrtNow)
+			}
+		},
+		func() { gasFees, gasErr = blockchain.GasFees(ctx, client, header.Number) },
+		func() { swaps, swapsErr = blockchain.FetchSwaps(ctx, client, poolAddr, fromBlock, toBlock) },
+		func() {
+			liqEvents, liqErr = blockchain.FetchLiquidityEvents(ctx, client, poolAddr, fromBlock, toBlock)
+		},
+		func() { binanceMin, binanceMinErr = exchanges.BinanceMinutePrices(ctx, "ETHUSDC", hourStart, hourEnd) },
+		func() { bybitMin, bybitMinErr = exchanges.BybitMinutePrices(ctx, "ETHUSDC", hourStart, hourEnd) },
+		// пункт 24: позиции, внутри диапазона которых текущая цена
+		func() {
+			if priceErr != nil {
+				return
+			}
+			rangePositions, rangeErr = subgraph.InRangePositions(ctx, poolAddr, tickNow, os.Getenv("GRAPH_API_KEY"))
+		},
+	)
+	if swapsErr != nil {
+		log.Fatal(swapsErr)
 	}
-
-	// для пункта 11: события Mint (добавили деньги) и Burn (забрали) за тот же час, ошибку печатаем в пункте 11
-	liqEvents, liqErr := blockchain.FetchLiquidityEvents(ctx, client, poolAddr, fromBlock, toBlock)
 	liqChanges := make([]metrics.LiquidityChange, 0, len(liqEvents))
 	for _, e := range liqEvents {
-		liqChanges = append(liqChanges, metrics.LiquidityChange{Added: e.Added, Amount0: e.Amount0, Amount1: e.Amount1})
+		liqChanges = append(liqChanges, metrics.LiquidityChange{
+			Added: e.Added, TickLower: e.TickLower, TickUpper: e.TickUpper, Amount0: e.Amount0, Amount1: e.Amount1,
+		})
 	}
 
 	amounts := make([]*big.Int, 0, len(swaps))
@@ -142,10 +191,7 @@ func main() {
 	volume := metrics.VolumeUSDC(amounts)
 	flow := metrics.BuySellUSDC(amounts)
 
-	// для пункта 17: кто отправил каждую транзакцию (from), ошибку печатаем в пункте 17
-	txSenders, sendersErr := blockchain.TxSenders(ctx, client, txHashes)
-
-	// для пункта 19: время блоков с обменами и минутные свечи бирж за тот же час
+	// для пункта 19: время блоков с обменами. Свечи бирж уже скачаны во второй волне
 	var swapBlocks []uint64
 	seenBlock := make(map[uint64]bool)
 	for _, s := range swaps {
@@ -154,11 +200,17 @@ func main() {
 			swapBlocks = append(swapBlocks, s.Block)
 		}
 	}
-	blockTime, blockTimeErr := blockchain.BlockTimestamps(ctx, client, swapBlocks)
-	hourStart := time.Unix(int64(header.Time), 0).Add(-time.Duration(blocksPerHour)*12*time.Second - 2*time.Minute)
-	hourEnd := time.Unix(int64(header.Time), 0).Add(time.Minute)
-	binanceMin, binanceMinErr := exchanges.BinanceMinutePrices(ctx, "ETHUSDC", hourStart, hourEnd)
-	bybitMin, bybitMinErr := exchanges.BybitMinutePrices(ctx, "ETHUSDC", hourStart, hourEnd)
+	// отправители транзакций и время блоков друг от друга не зависят
+	var (
+		txSenders    []common.Address
+		sendersErr   error
+		blockTime    map[uint64]uint64
+		blockTimeErr error
+	)
+	parallel(
+		func() { txSenders, sendersErr = blockchain.TxSenders(ctx, client, txHashes) },
+		func() { blockTime, blockTimeErr = blockchain.BlockTimestamps(ctx, client, swapBlocks) },
+	)
 	var arbSwaps []metrics.ArbSwap
 	var arbErr error
 	switch {
@@ -374,6 +426,97 @@ func main() {
 				mev.Sandwiches, mev.BotUSDC, mev.VictimUSDC)
 		}
 	}
+	// выводим 21 пункт
+	switch {
+	case activeLiqErr != nil:
+		fmt.Printf("21. Active liquidity: не удалось узнать L — %v\n", activeLiqErr)
+	case priceErr != nil:
+		fmt.Printf("21. Active liquidity: нет тика — %v\n", priceErr)
+	default:
+		fmt.Printf("21. Active liquidity: L = %s (тик %d; позиции, внутри диапазона которых текущая цена)\n",
+			activeLiq.String(), tickNow)
+	}
+	// выводим 22 пункт
+	switch {
+	case priceErr != nil:
+		fmt.Printf("22. Ликвидность около цены: нет текущей цены — %v\n", priceErr)
+	case activeLiqErr != nil:
+		fmt.Printf("22. Ликвидность около цены: нет активной ликвидности — %v\n", activeLiqErr)
+	case spacingErr != nil:
+		fmt.Printf("22. Ликвидность около цены: не удалось узнать шаг тиков — %v\n", spacingErr)
+	case tickNetsErr != nil:
+		fmt.Printf("22. Ликвидность около цены: не удалось прочитать тики — %v\n", tickNetsErr)
+	default:
+		price := pool.ETHPriceUSDC(sqrtNow)
+		steps := make([]metrics.TickLiquidity, len(tickNets))
+		for i, n := range tickNets {
+			steps[i] = metrics.TickLiquidity{Tick: n.Tick, Net: n.Net}
+		}
+		near := metrics.NearbyLiquidity(sqrtNow, activeLiq, steps, nearbyBand, price)
+		fmt.Printf("22. Ликвидность около цены (+/-%.0f%%, %.2f .. %.2f USDC): %.2f USDC и %.4f ETH ≈ %.2f USDC, всего %.2f USDC (занятых тиков: %d)\n",
+			nearbyBand*100, price*(1-nearbyBand), price*(1+nearbyBand),
+			near.USDC, near.WETH, near.WETHinUSD, near.TotalUSD, near.Ticks)
+		if imb, ok := metrics.LiquidityImbalance(near.WETHinUSD, near.USDC); ok {
+			fmt.Printf("23. Liquidity imbalance: %+.3f (сверху %.2f USDC, снизу %.2f USDC)\n",
+				imb, near.WETHinUSD, near.USDC)
+		} else {
+			fmt.Println("23. Liquidity imbalance: в полосе нет ликвидности")
+		}
+	}
+	if priceErr != nil || activeLiqErr != nil || spacingErr != nil || tickNetsErr != nil {
+		fmt.Println("23. Liquidity imbalance: нет данных полосы, причина в пункте 22")
+	}
+	// выводим 24 пункт
+	switch {
+	case rangeErr != nil:
+		fmt.Printf("24. Доля капитала in range: %v\n", rangeErr)
+	case priceErr != nil:
+		fmt.Printf("24. Доля капитала in range: нет текущей цены — %v\n", priceErr)
+	case activeLiqErr != nil:
+		fmt.Printf("24. Доля капитала in range: нет активной ликвидности — %v\n", activeLiqErr)
+	case tokensErr != nil:
+		fmt.Printf("24. Доля капитала in range: не удалось узнать монеты пула — %v\n", tokensErr)
+	case usdcErr != nil:
+		fmt.Printf("24. Доля капитала in range: ошибка баланса USDC — %v\n", usdcErr)
+	case wethErr != nil:
+		fmt.Printf("24. Доля капитала in range: ошибка баланса WETH — %v\n", wethErr)
+	default:
+		price := pool.ETHPriceUSDC(sqrtNow)
+		tvl := metrics.PoolTVL(usdcRaw, wethRaw, price)
+		positions := make([]metrics.RangePosition, len(rangePositions))
+		for i, p := range rangePositions {
+			positions[i] = metrics.RangePosition{TickLower: p.TickLower, TickUpper: p.TickUpper, Liquidity: p.Liquidity}
+		}
+		inRange := metrics.CapitalInRange(sqrtNow, tickNow, price, positions)
+		switch {
+		case !metrics.LiquidityAgrees(inRange.Liquidity, activeLiq, inRangeLiqSlack):
+			fmt.Printf("24. Доля капитала in range: список позиций не сходится с активной ликвидностью (позиции %s, пул %s)\n",
+				inRange.Liquidity, activeLiq)
+		default:
+			share, ok := metrics.InRangeShare(inRange.TotalUSD, tvl.TotalUSD)
+			if !ok {
+				fmt.Println("24. Доля капитала in range: TVL нулевой")
+				break
+			}
+			fmt.Printf("24. Доля капитала in range: %.3f (%.2f USDC из TVL %.2f, позиций %d: %.2f USDC и %.4f ETH ≈ %.2f USDC)\n",
+				share, inRange.TotalUSD, tvl.TotalUSD, inRange.Positions, inRange.USDC, inRange.WETH, inRange.WETHinUSD)
+		}
+	}
+	// выводим 25 пункт
+	switch {
+	case liqErr != nil:
+		fmt.Printf("25. Изменение распределения ликвидности: ошибка загрузки Mint/Burn — %v\n", liqErr)
+	case priceErr != nil:
+		fmt.Printf("25. Изменение распределения ликвидности: нет текущей цены — %v\n", priceErr)
+	default:
+		low, high := metrics.BandTicks(tickNow, nearbyBand)
+		near, far := metrics.LiquidityDistribution(liqChanges, low, high, pool.ETHPriceUSDC(sqrtNow))
+		fmt.Printf("25. Изменение распределения ликвидности (+/-%.0f%%):\n", nearbyBand*100)
+		fmt.Printf("   рядом с ценой: %+.2f USDC (добавлений %d: %.2f USDC и %.4f ETH; изъятий %d: %.2f USDC и %.4f ETH)\n",
+			near.NetUSD, near.Adds, near.AddedUSDC, near.AddedWETH, near.Removes, near.RemovedUSDC, near.RemovedWETH)
+		fmt.Printf("   далеко: %+.2f USDC (добавлений %d: %.2f USDC и %.4f ETH; изъятий %d: %.2f USDC и %.4f ETH)\n",
+			far.NetUSD, far.Adds, far.AddedUSDC, far.AddedWETH, far.Removes, far.RemovedUSDC, far.RemovedWETH)
+	}
 }
 
 // impactQuote - ответы Quoter для одного размера сделки (пункт 14)
@@ -387,6 +530,86 @@ type impactQuote struct {
 func toRaw(amount, decimals float64) *big.Int {
 	raw, _ := new(big.Float).Mul(big.NewFloat(amount), big.NewFloat(decimals)).Int(nil)
 	return raw
+}
+
+// loadEnvFile подхватывает ключи из .env в текущей директории. Уже заданные переменные не перезаписывает
+func loadEnvFile(path string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" || os.Getenv(key) != "" {
+			continue
+		}
+		os.Setenv(key, strings.TrimSpace(val))
+	}
+}
+
+// parallel запускает независимые запросы одновременно и ждет, пока закончатся все
+func parallel(fns ...func()) {
+	var wg sync.WaitGroup
+	wg.Add(len(fns))
+	for _, fn := range fns {
+		go func(fn func()) {
+			defer wg.Done()
+			fn()
+		}(fn)
+	}
+	wg.Wait()
+}
+
+// quoteImpacts спрашивает Quoter покупку и продажу для каждого размера сразу, а не по очереди
+func quoteImpacts(ctx context.Context, client *ethclient.Client, token0, token1 common.Address, feePips uint32, sqrtNow *big.Int) ([]impactQuote, error) {
+	ethPrice := pool.ETHPriceUSDC(sqrtNow)
+	sizes := []float64{10_000, 100_000, 1_000_000}
+	out := make([]impactQuote, len(sizes))
+	errs := make([]error, len(sizes))
+	var wg sync.WaitGroup
+	for i, usd := range sizes {
+		wg.Add(1)
+		go func(i int, usd float64) {
+			defer wg.Done()
+			usdcIn := toRaw(usd, 1e6)
+			wethIn := toRaw(usd/ethPrice, 1e18)
+			var buy, sell blockchain.Quote
+			var buyErr, sellErr error
+			parallel(
+				func() { buy, buyErr = blockchain.QuoteExactInput(ctx, client, token0, token1, feePips, usdcIn) },
+				func() { sell, sellErr = blockchain.QuoteExactInput(ctx, client, token1, token0, feePips, wethIn) },
+			)
+			switch {
+			case buyErr != nil:
+				errs[i] = buyErr
+			case sellErr != nil:
+				errs[i] = sellErr
+			default:
+				out[i] = impactQuote{
+					usd:       usd,
+					buy:       metrics.ImpactTrade{USDCRaw: usdcIn, WETHRaw: buy.AmountOut, PriceAfter: pool.ETHPriceUSDC(buy.SqrtPriceX96After)},
+					sell:      metrics.ImpactTrade{USDCRaw: sell.AmountOut, WETHRaw: wethIn, PriceAfter: pool.ETHPriceUSDC(sell.SqrtPriceX96After)},
+					buyTicks:  buy.TicksCrossed,
+					sellTicks: sell.TicksCrossed,
+				}
+			}
+		}(i, usd)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // protocolCut - подпись доли протокола для вывода: 0 = "ничего", N = "1/N"

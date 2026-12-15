@@ -5,6 +5,7 @@ package blockchain
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum"
@@ -98,10 +99,21 @@ var burnTopic = crypto.Keccak256Hash([]byte(
 
 // LiquidityEvent - одно добавление (Mint) или изъятие (Burn) ликвидности
 type LiquidityEvent struct {
-	Block   uint64
-	Added   bool     // true - Mint (добавили), false - Burn (забрали)
-	Amount0 *big.Int // USDC, 6 decimals
-	Amount1 *big.Int // WETH, 18 decimals
+	Block     uint64
+	Added     bool     // true - Mint (добавили), false - Burn (забрали)
+	TickLower int32    // нижняя граница диапазона позиции
+	TickUpper int32    // верхняя граница диапазона позиции
+	Amount0   *big.Int // USDC, 6 decimals
+	Amount1   *big.Int // WETH, 18 decimals
+}
+
+// topicInt24 читает индексированный int24 из Topics: число дополняют до 32 байт со знаком
+func topicInt24(topic common.Hash) int32 {
+	v := new(big.Int).SetBytes(topic[:])
+	if topic[0]&0x80 != 0 {
+		v.Sub(v, new(big.Int).Lsh(big.NewInt(1), 256))
+	}
+	return int32(v.Int64())
 }
 
 // FetchLiquidityEvents скачивает все Mint и Burn пула в блоках from..to (включительно) по порядку
@@ -122,6 +134,12 @@ func FetchLiquidityEvents(ctx context.Context, client *ethclient.Client, pool co
 		}
 
 		for _, lg := range logs {
+			// topics: подпись, owner, tickLower, tickUpper
+			if len(lg.Topics) < 4 {
+				return nil, fmt.Errorf("Mint/Burn без границ диапазона в блоке %d", lg.BlockNumber)
+			}
+			tickLower := topicInt24(lg.Topics[2])
+			tickUpper := topicInt24(lg.Topics[3])
 			if lg.Topics[0] == mintTopic {
 				// в Data лежат неиндексированные поля по порядку: sender, amount, amount0, amount1
 				ev, err := liquidityABI.Unpack("Mint", lg.Data)
@@ -129,10 +147,12 @@ func FetchLiquidityEvents(ctx context.Context, client *ethclient.Client, pool co
 					return nil, err
 				}
 				events = append(events, LiquidityEvent{
-					Block:   lg.BlockNumber,
-					Added:   true,
-					Amount0: ev[2].(*big.Int),
-					Amount1: ev[3].(*big.Int),
+					Block:     lg.BlockNumber,
+					Added:     true,
+					TickLower: tickLower,
+					TickUpper: tickUpper,
+					Amount0:   ev[2].(*big.Int),
+					Amount1:   ev[3].(*big.Int),
 				})
 			} else {
 				// в Data: amount, amount0, amount1
@@ -141,10 +161,12 @@ func FetchLiquidityEvents(ctx context.Context, client *ethclient.Client, pool co
 					return nil, err
 				}
 				events = append(events, LiquidityEvent{
-					Block:   lg.BlockNumber,
-					Added:   false,
-					Amount0: ev[1].(*big.Int),
-					Amount1: ev[2].(*big.Int),
+					Block:     lg.BlockNumber,
+					Added:     false,
+					TickLower: tickLower,
+					TickUpper: tickUpper,
+					Amount0:   ev[1].(*big.Int),
+					Amount1:   ev[2].(*big.Int),
 				})
 			}
 		}
